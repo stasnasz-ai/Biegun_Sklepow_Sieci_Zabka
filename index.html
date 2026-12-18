@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Biegun niedostępności Żabki</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="css/L.Control.MousePosition.css">
+<link rel="stylesheet" href="css/MarkerCluster.css">
+<link rel="stylesheet" href="css/MarkerCluster.Default.css">
+<style>
+html, body, #map { height: 100%; margin: 0; }
+.zdot { width: 10px; height: 10px; background: #1f9d55;
+border: 2px solid white; border-radius: 50%; }
+.rank { background: #c2185b; color: white; border-radius: 50%;
+text-align: center; line-height: 26px; font-weight: bold; }
+.panel { background: white; padding: 12px; border-radius: 8px;
+max-width: 280px; font: 14px system-ui; }
+.big { font-size: 28px; color: #1d6b3a; font-weight: bold; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="js/L.Control.MousePosition.js"></script>
+<script src="js/leaflet.markercluster.js"></script>
+<script src="js/d3-delaunay.min.js"></script>
+<script src="data/miejscowosci_PL.js"></script>
+<script type="module">
+const bb = L.latLngBounds([49.002, 14.1229], [54.8364, 24.1458]);
+const map = L.map('map', {wheelDebounceTime: 15});
+const esriUrl = 'https://server.arcgisonline.com/ArcGIS/rest/services/' +
+	'Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}';
+const base = L.tileLayer(esriUrl, {
+	maxZoom: 19, maxNativeZoom: 16,
+	attribution: 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap'
+});
+base.addTo(map);
+map.fitBounds(bb);
+const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+	maxZoom:19, referrerPolicy: 'strict-origin-when-cross-origin',
+	attribution: '&copy; OpenStreetMap'
+});
+base.once('tileerror', () => {
+	if (map.hasLayer(base)){
+		map.removeLayer(base);
+		osm.addTo(map);
+	}
+});
+const podklady = {'Esri jasnoszary': base, 'OpenStreetMap': osm};
+const warstwy = L.control.layers(podklady, {}).addTo(map);
+L.control.scale({imperial: false}).addTo(map);
+map.createPane('distance');
+map.getPane('distance').style.zIndex = 350;
+
+const raster = L.imageOverlay('data/odleglosci.png', bb,
+{opacity: 0.75, pane: 'distance'});
+raster.addTo(map);
+warstwy.addOverlay(raster, 'Odległość');
+
+const response = await fetch('data/zabki.geojson');
+if (!response.ok) throw new Error('Błąd wczytywania: zabki.geojson');
+const zabkiGeoJSON = await response.json();
+console.log('Wczytano sklepów:', zabkiGeoJSON.features.length);
+
+function esc(tekst) {
+if (tekst === null || tekst === undefined) return '';
+return String(tekst)
+.split('&').join('&amp;')
+.split('<').join('&lt;')
+.split('>').join('&gt;')
+.split('"').join('&quot;')
+.split("'").join('&#39;');
+}
+function nempty(tekst) {
+return tekst !== null && tekst !== undefined && String(tekst).trim() !== '';
+}
+function sklepOpis(wl) {
+const adres = [wl.addr, wl.city].filter(nempty).join(', ');
+if (adres === '') return esc(wl.name) + ' — brak danych adresowych';
+return esc(wl.name) + ': ' + esc(adres);
+}
+const icon = L.divIcon({className: '', html: '<div class="zdot"></div>',
+iconSize: [14, 14]});
+const shopLayer = L.geoJSON(zabkiGeoJSON, {
+pointToLayer: (feature, latlng) => L.marker(latlng, {icon: icon}),
+onEachFeature: (feature, layer) => {
+const id = feature.properties.id;
+layer.bindTooltip(sklepOpis(feature.properties));
+layer.on('mouseover', () => pokazKomorke(id));
+layer.on('mouseout', () => cells.clearLayers());
+}
+});
+const clusters = L.markerClusterGroup({
+disableClusteringAtZoom: 15, animate: false, showCoverageOnHover: false
+});
+clusters.addLayer(shopLayer);
+clusters.addTo(map);
+warstwy.addOverlay(clusters, 'Żabki');
+
+const LAT0 = 52, LON0 = 19.4;
+const B = 111195;
+const A = B * Math.cos(LAT0 * Math.PI / 180);
+function proj(lat, lon) { // stopnie na metry 
+return [(lon - LON0) * A, (lat - LAT0) * B];
+}
+function unproj(x, y) { // metry na stopnie 
+return [LAT0 + y / B, LON0 + x / A];
+}
+function odleglosc(p, q) { // odl pkt
+return Math.hypot(p[0] - q[0], p[1] - q[1]);
+}
+
+const shops = zabkiGeoJSON.features.map(f => {
+const lon = f.geometry.coordinates[0]; 
+const lat = f.geometry.coordinates[1];
+return {
+id: f.properties.id, name: f.properties.name,
+addr: f.properties.addr, city: f.properties.city,
+lat: lat, lon: lon, xy: proj(lat, lon)
+};
+});
+if (shops.length === 0) throw new Error('Brak sklepów w Polsce, scenariusz apokaliptyczny');
+//Delaunay
+const D = d3.Delaunay.from(shops.map(s => s.xy));
+//linia do koneksji
+const cursorLine = L.polyline([], {
+    color: 'red',
+    weight: 3,
+    opacity: 0.9,
+    dashArray: '6, 6',
+    interactive: false
+}).addTo(map);
+
+
+map.on('mousemove', function(e) {
+    const lat = e.latlng.lat;
+    const lon = e.latlng.lng;
+
+    const xy = proj(lat, lon);
+
+    const nearestIndex = D.find(xy[0], xy[1]);
+    const nearestShop = shops[nearestIndex];
+
+    cursorLine.setLatLngs([
+        e.latlng,
+        [nearestShop.lat, nearestShop.lon]
+    ]);
+});
+
+map.on('mouseout', function() {
+    cursorLine.setLatLngs([]);
+});
+
+//pozycja kursora tutaj, o tu tu\|/
+L.control.mousePosition({
+    position: 'bottomright',
+    emptystring: '',
+    formatter: (lon, lat) => {
+        const xy = proj(lat, lon);
+        const nearestIndex = D.find(xy[0], xy[1]);
+        const nearestShop = shops[nearestIndex];
+        const distance = Math.round(map.distance(
+            L.latLng(lat, lon),
+            L.latLng(nearestShop.lat, nearestShop.lon)
+        ));
+        return `${lat.toFixed(5)}° N, ${lon.toFixed(5)}° E  |  Najbliższa Żabka: ${distance.toLocaleString('pl-PL')} m`;
+    }
+}).addTo(map);
+const rogSW = proj(bb.getSouth(), bb.getWest());
+const rogNE = proj(bb.getNorth(), bb.getEast());
+const V = D.voronoi([rogSW[0], rogSW[1], rogNE[0], rogNE[1]]);
+//Woronoj
+const cells = L.layerGroup().addTo(map);
+function pokazKomorke(id) {
+cells.clearLayers();
+const poligon = V.cellPolygon(id); // punkty w metrach
+if (poligon === null) return;
+const wierzcholki = poligon.map(p => unproj(p[0], p[1]));
+L.polygon(wierzcholki, {interactive: false}).addTo(cells);
+}
+function km(d) {
+return (d / 1000).toFixed(1) + ' km';
+}
+const KIND = {city: 'miasto', town: 'miasto', village: 'wieś', hamlet: 'osada'};
+const places = miejscowosci.map(m => ({
+lat: m[0], lon: m[1], name: m[2], kind: KIND[m[3]] || m[3], xy: proj(m[0], m[1])
+}));
+//Odl miasta do najbl sklepu
+let hint = 0;
+for (const p of places) {
+hint = D.find(p.xy[0], p.xy[1], hint);
+p.shop = hint;
+p.r = odleglosc(p.xy, shops[hint].xy);
+}
+places.sort((a, b) => b.r - a.r);
+//Ranking
+const regions = [];
+for (const p of places) {
+let pasuje = true;
+for (const q of regions) {
+if (odleglosc(p.xy, q.xy) < p.r + q.r) {
+pasuje = false;
+break;
+}
+}
+if (pasuje) regions.push(p);
+if (regions.length === 10) break;
+}
+if (regions.length === 0) throw new Error('Nie znaleziono obszaru');
+const best = regions[0];
+regions.forEach((reg, k) => {
+console.log((k + 1) + '. ' + reg.name + ' (' + reg.kind + '): ' + km(reg.r));
+});
+//wyswietl ranking
+const pole = L.layerGroup().addTo(map);
+regions.forEach((reg, k) => {
+const okrag = [];
+for (let i = 0; i < 120; i++) {
+const t = i * Math.PI / 60;
+const x = reg.xy[0] + reg.r * Math.cos(t);
+const y = reg.xy[1] + reg.r * Math.sin(t);
+okrag.push(unproj(x, y));
+}
+L.polygon(okrag, {color: '#c2185b', fillOpacity: 0.12}).addTo(pole);
+const miasto = shops[reg.shop].city;
+let opis = (k + 1) + '. ' + esc(reg.name) + ' (' + esc(reg.kind) + '): ';
+opis += km(reg.r) + ' do Żabki';
+if (miasto) opis += ' w: ' + esc(miasto);
+const ikonaNumeru = L.divIcon({className: 'rank', html: String(k + 1),
+iconSize: [26, 26]});
+L.marker([reg.lat, reg.lon], {icon: ikonaNumeru}).bindTooltip(opis).addTo(pole);
+});
+warstwy.addOverlay(pole, '10 obszarów');
+
+//panele
+const panel = L.control({position: 'bottomleft'});
+const el = L.DomUtil.create('div', 'panel');
+panel.onAdd = () => el;
+panel.addTo(map);
+L.DomEvent.disableClickPropagation(el);
+L.DomEvent.disableScrollPropagation(el);
+el.innerHTML = '<b>Biegun niedostępności Żabki</b>';
+
+el.innerHTML += '<div class="big">≈ ' + km(best.r) + '</div>';
+el.innerHTML += '<b>' + esc(best.name) + '</b> (' + esc(best.kind) + '), ' +
+best.lat.toFixed(3) + '°, ' + best.lon.toFixed(3) + '°<br>';
+
+let lista = '<details>';
+lista += '<summary>Ranking miejscowości (' + regions.length + ')</summary>';
+lista += '<ol style="margin:4px 0;padding-left:22px">';
+for (const reg of regions) {
+lista += '<li>' + esc(reg.name) + ': ' + km(reg.r) + '</li>';
+}
+lista += '</ol></details>';
+el.innerHTML += lista;
+
+el.innerHTML += 'Sklepów: ' + shops.length + ', miejscowości: ' + places.length;
+el.innerHTML += '<br>';
+const colors = ['#fffbe0', '#fdd36a', '#f08a3c', '#c63b4a', '#6b1d6e', '#2a0d3d'];
+let legenda = '<div style="height:10px;background:linear-gradient(90deg,' +
+colors.join(',') + ')"></div>';
+legenda += '<div style="display:flex;justify-content:space-between;font-size:11px">';
+for (let k = 0; k <= 5; k++) {
+legenda += '<span>' + (9 * k) + (k === 5 ? ' km' : '') + '</span>';
+}
+legenda += '</div>';
+el.innerHTML += legenda;
+
+let dragHTML = '<label style="display:block;margin-top:8px">';
+dragHTML += 'Intensywność warstwy gęstości: ';
+dragHTML += '<output>25%</output>';
+dragHTML += '<input type="range" min="0" max="100" value="25"';
+dragHTML += ' style="width:100%;margin:4px 0"></label>';
+el.innerHTML += dragHTML;
+const suwak = el.querySelector('input');
+const wartosc = el.querySelector('output');
+suwak.oninput = () => {
+raster.setOpacity(1 - suwak.value / 100);
+wartosc.textContent = suwak.value + '%';
+};
+</script>
+</body>
+</html>
